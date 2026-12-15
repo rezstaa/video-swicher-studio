@@ -2,6 +2,9 @@
 
 Aplikasi Video Switcher real-time untuk Windows berbasis Python & PySide6 yang mendukung Display Capture (DXGI / mss), Kamera & USB Video Capture (Iriun Webcam #1-#4, Camo, UVC/HDMI Capture), Window Capture spesifik, Input & Output NDI, File Video/Gambar, serta output langsung ke **NDI**, **OBS Virtual Camera**, atau **OBS Window Capture**.
 
+aplikasi ini untuk membantu pergantian kamera dengan mudah.
+budget jika tidak memeiliki video swicher yang notabene harganya mahal
+
 ## Fitur Utama
 - **Multi-Source Input (5+ slot dinamis):**
   - **Display Capture:** DXGI Desktop Duplication (`dxcam`) dengan fallback `mss`.
