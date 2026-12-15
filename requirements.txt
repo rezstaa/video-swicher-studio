@@ -1,0 +1,7 @@
+PySide6>=6.7.0
+mss>=10.0.0
+dxcam>=0.3.0
+opencv-python>=4.10.0
+pyvirtualcam>=0.14.0
+av>=14.0.0
+numpy>=2.0.0
