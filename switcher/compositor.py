@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 import time
 from typing import Dict, List, Optional
@@ -143,6 +145,7 @@ class SwitcherEngine:
         self.vcam_output = VirtualCamOutput()
 
         self._stop_event = threading.Event()
+        self._wakeup_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def set_slot(self, slot_id: str, source: VideoSource) -> None:
@@ -167,6 +170,7 @@ class SwitcherEngine:
             with self._lock:
                 self._retired_sources = [s for s in self._retired_sources if s._thread is not None and s._thread.is_alive()]
                 self._retired_sources.append(old_source)
+        self._wakeup_event.set()
 
     def remove_slot(self, slot_id: str) -> None:
         old_source: Optional[VideoSource] = None
@@ -205,11 +209,13 @@ class SwitcherEngine:
 
         if restart_vcam:
             self.vcam_output.start(width, height, fps)
+        self._wakeup_event.set()
 
     def select_preview(self, slot_id: str) -> None:
         with self._lock:
             if slot_id in self._sources:
                 self.preview_id = slot_id
+        self._wakeup_event.set()
 
     def cut_to(self, slot_id: Optional[str] = None) -> None:
         """Cut directly to slot_id or perform a standard PVW <-> PGM swap."""
@@ -222,6 +228,7 @@ class SwitcherEngine:
                     self.program_id = slot_id
             else:
                 self.program_id, self.preview_id = self.preview_id, self.program_id
+        self._wakeup_event.set()
 
     def trigger_auto(self) -> None:
         with self._lock:
@@ -231,6 +238,7 @@ class SwitcherEngine:
             self._auto_start_time = time.perf_counter() - (
                 self._tbar_progress * (self.transition_duration_ms / 1000.0)
             )
+        self._wakeup_event.set()
 
     def set_tbar(self, progress: float) -> bool:
         """Update manual T-bar progress [0.0, 1.0]. Returns True if transition completed."""
@@ -262,6 +270,7 @@ class SwitcherEngine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wakeup_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self.vcam_output.stop()
@@ -297,6 +306,14 @@ class SwitcherEngine:
             return self._output_fps
 
     def _run(self) -> None:
+        winmm = None
+        if sys.platform == "win32":
+            try:
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
+
         fps_count = 0
         fps_timer = time.perf_counter()
         measured_fps = 0.0
@@ -304,131 +321,145 @@ class SwitcherEngine:
         last_pvw_key: tuple = ()
         cached_composed: Optional[np.ndarray] = None
         cached_pvw: Optional[np.ndarray] = None
+        next_deadline = time.perf_counter()
 
-        while not self._stop_event.is_set():
-            t0 = time.perf_counter()
-            with self._lock:
-                w, h, fps = self.width, self.height, self.fps
-                pgm_id = self.program_id
-                pvw_id = self.preview_id
-                pip_id = self.pip_source_id
-                pgm_src = self._sources.get(pgm_id)
-                pvw_src = self._sources.get(pvw_id)
-                pip_enabled = self.pip_enabled
-                pip_src = self._sources.get(pip_id) if pip_enabled else None
-                pip_corner = self.pip_corner
-                pip_scale = self.pip_scale
-                style = self.transition_style
-                dur_s = max(0.05, self.transition_duration_ms / 1000.0)
-                ftb_target = 1.0 if self.ftb_enabled else 0.0
+        try:
+            while not self._stop_event.is_set():
+                self._wakeup_event.clear()
+                t0 = time.perf_counter()
+                with self._lock:
+                    w, h, fps = self.width, self.height, self.fps
+                    pgm_id = self.program_id
+                    pvw_id = self.preview_id
+                    pip_id = self.pip_source_id
+                    pgm_src = self._sources.get(pgm_id)
+                    pvw_src = self._sources.get(pvw_id)
+                    pip_enabled = self.pip_enabled
+                    pip_src = self._sources.get(pip_id) if pip_enabled else None
+                    pip_corner = self.pip_corner
+                    pip_scale = self.pip_scale
+                    style = self.transition_style
+                    dur_s = max(0.05, self.transition_duration_ms / 1000.0)
+                    ftb_target = 1.0 if self.ftb_enabled else 0.0
 
-                active_ids = {pgm_id, pvw_id}
-                if pip_enabled and pip_id:
-                    active_ids.add(pip_id)
-                for sid, s in self._sources.items():
-                    s.set_priority(sid in active_ids)
+                    active_ids = {pgm_id, pvw_id}
+                    if pip_enabled and pip_id:
+                        active_ids.add(pip_id)
+                    for sid, s in self._sources.items():
+                        s.set_priority(sid in active_ids)
 
-                if self._auto_active:
-                    elapsed_t = t0 - self._auto_start_time
-                    prog = elapsed_t / dur_s
-                    if prog >= 1.0:
-                        self.program_id, self.preview_id = self.preview_id, self.program_id
-                        pgm_id, pvw_id = pvw_id, pgm_id
-                        self._auto_active = False
-                        self._tbar_progress = 0.0
-                        pgm_src, pvw_src = pvw_src, pgm_src
-                        progress = 0.0
+                    if self._auto_active:
+                        elapsed_t = t0 - self._auto_start_time
+                        prog = elapsed_t / dur_s
+                        if prog >= 1.0:
+                            self.program_id, self.preview_id = self.preview_id, self.program_id
+                            pgm_id, pvw_id = pvw_id, pgm_id
+                            self._auto_active = False
+                            self._tbar_progress = 0.0
+                            pgm_src, pvw_src = pvw_src, pgm_src
+                            progress = 0.0
+                        else:
+                            self._tbar_progress = prog
+                            progress = prog
                     else:
-                        self._tbar_progress = prog
-                        progress = prog
-                else:
-                    progress = self._tbar_progress
+                        progress = self._tbar_progress
 
-            # Smooth Fade-to-Black level update
-            step = 1.0 / max(1.0, fps * 0.35)
-            if self._ftb_level < ftb_target:
-                self._ftb_level = min(1.0, self._ftb_level + step)
-            elif self._ftb_level > ftb_target:
-                self._ftb_level = max(0.0, self._ftb_level - step)
+                # Smooth Fade-to-Black level update
+                step = 1.0 / max(1.0, fps * 0.35)
+                if self._ftb_level < ftb_target:
+                    self._ftb_level = min(1.0, self._ftb_level + step)
+                elif self._ftb_level > ftb_target:
+                    self._ftb_level = max(0.0, self._ftb_level - step)
 
-            pgm_seq_in = pgm_src.get_frame_seq() if pgm_src else 0
-            pvw_seq_in = pvw_src.get_frame_seq() if pvw_src else 0
-            pip_seq_in = pip_src.get_frame_seq() if (pip_enabled and pip_src) else 0
+                pgm_seq_in = pgm_src.get_frame_seq() if pgm_src else 0
+                pvw_seq_in = pvw_src.get_frame_seq() if pvw_src else 0
+                pip_seq_in = pip_src.get_frame_seq() if (pip_enabled and pip_src) else 0
 
-            pvw_key = (pvw_id, pvw_seq_in, w, h)
-            pvw_changed = pvw_key != last_pvw_key or cached_pvw is None
-            if pvw_changed:
-                pvw_raw = pvw_src.get_frame() if pvw_src else make_slate(w, h, "PREVIEW", "No Source")
-                if pvw_raw.shape[1] != w or pvw_raw.shape[0] != h:
-                    pvw_raw = cv2.resize(pvw_raw, (w, h), interpolation=cv2.INTER_LINEAR)
-                cached_pvw = pvw_raw
-                last_pvw_key = pvw_key
-            else:
-                pvw_raw = cached_pvw
-
-            pgm_key = (
-                pgm_id,
-                pgm_seq_in,
-                pvw_id if progress > 0.001 else "",
-                pvw_seq_in if progress > 0.001 else 0,
-                round(progress, 3),
-                style if progress > 0.001 else "",
-                pip_enabled,
-                pip_id if pip_enabled else "",
-                pip_seq_in,
-                pip_corner if pip_enabled else "",
-                round(pip_scale, 2) if pip_enabled else 0.0,
-                round(self._ftb_level, 3),
-                w,
-                h,
-            )
-            pgm_changed = pgm_key != last_pgm_key or cached_composed is None
-            if pgm_changed:
-                pgm_raw = pgm_src.get_frame() if pgm_src else make_slate(w, h, "PROGRAM", "No Source")
-                if pgm_raw.shape[1] != w or pgm_raw.shape[0] != h:
-                    pgm_raw = cv2.resize(pgm_raw, (w, h), interpolation=cv2.INTER_LINEAR)
-
-                composed = _blend_frames(pgm_raw, pvw_raw, progress, style) if progress > 0.001 else pgm_raw
-
-                if pip_enabled and pip_src is not None and pip_src is not pgm_src:
-                    pip_raw = pip_src.get_frame()
-                    composed = _overlay_pip(composed, pip_raw, pip_corner, pip_scale)
-
-                if self._ftb_level > 0.001:
-                    gain = 1.0 - self._ftb_level
-                    composed = cv2.convertScaleAbs(composed, alpha=gain, beta=0)
-
-                composed = np.ascontiguousarray(composed)
-                cached_composed = composed
-                last_pgm_key = pgm_key
-            else:
-                composed = cached_composed
-
-            # Push to OBS outputs
-            if self.vcam_output.active:
-                self.vcam_output.send_frame(composed)
-            if self.ndi_output.active:
-                self.ndi_output.send_frame(composed, fps=fps)
-            if self.ndi_preview_output.active:
-                self.ndi_preview_output.send_frame(pvw_raw, fps=fps)
-
-            fps_count += 1
-            now = time.perf_counter()
-            if now - fps_timer >= 1.0:
-                measured_fps = fps_count / (now - fps_timer)
-                fps_count = 0
-                fps_timer = now
-
-            with self._lock:
-                self._program_frame = composed
-                self._preview_frame = pvw_raw
-                if pgm_changed:
-                    self._program_seq += 1
+                pvw_key = (pvw_id, pvw_seq_in, w, h)
+                pvw_changed = pvw_key != last_pvw_key or cached_pvw is None
                 if pvw_changed:
-                    self._preview_seq += 1
-                self._output_fps = measured_fps
+                    pvw_raw = pvw_src.get_frame() if pvw_src else make_slate(w, h, "PREVIEW", "No Source")
+                    if pvw_raw.shape[1] != w or pvw_raw.shape[0] != h:
+                        pvw_raw = cv2.resize(pvw_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+                    cached_pvw = pvw_raw
+                    last_pvw_key = pvw_key
+                else:
+                    pvw_raw = cached_pvw
 
-            interval = 1.0 / max(5, fps)
-            elapsed = time.perf_counter() - t0
-            if elapsed < interval:
-                self._stop_event.wait(interval - elapsed)
+                pgm_key = (
+                    pgm_id,
+                    pgm_seq_in,
+                    pvw_id if progress > 0.001 else "",
+                    pvw_seq_in if progress > 0.001 else 0,
+                    round(progress, 3),
+                    style if progress > 0.001 else "",
+                    pip_enabled,
+                    pip_id if pip_enabled else "",
+                    pip_seq_in,
+                    pip_corner if pip_enabled else "",
+                    round(pip_scale, 2) if pip_enabled else 0.0,
+                    round(self._ftb_level, 3),
+                    w,
+                    h,
+                )
+                pgm_changed = pgm_key != last_pgm_key or cached_composed is None
+                if pgm_changed:
+                    pgm_raw = pgm_src.get_frame() if pgm_src else make_slate(w, h, "PROGRAM", "No Source")
+                    if pgm_raw.shape[1] != w or pgm_raw.shape[0] != h:
+                        pgm_raw = cv2.resize(pgm_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+
+                    composed = _blend_frames(pgm_raw, pvw_raw, progress, style) if progress > 0.001 else pgm_raw
+
+                    if pip_enabled and pip_src is not None and pip_src is not pgm_src:
+                        pip_raw = pip_src.get_frame()
+                        composed = _overlay_pip(composed, pip_raw, pip_corner, pip_scale)
+
+                    if self._ftb_level > 0.001:
+                        gain = 1.0 - self._ftb_level
+                        composed = cv2.convertScaleAbs(composed, alpha=gain, beta=0)
+
+                    composed = np.ascontiguousarray(composed)
+                    cached_composed = composed
+                    last_pgm_key = pgm_key
+                else:
+                    composed = cached_composed
+
+                # Push to OBS outputs
+                if self.vcam_output.active:
+                    self.vcam_output.send_frame(composed)
+                if self.ndi_output.active:
+                    self.ndi_output.send_frame(composed, fps=fps)
+                if self.ndi_preview_output.active:
+                    self.ndi_preview_output.send_frame(pvw_raw, fps=fps)
+
+                fps_count += 1
+                now = time.perf_counter()
+                if now - fps_timer >= 1.0:
+                    measured_fps = fps_count / (now - fps_timer)
+                    fps_count = 0
+                    fps_timer = now
+
+                with self._lock:
+                    self._program_frame = composed
+                    self._preview_frame = pvw_raw
+                    if pgm_changed:
+                        self._program_seq += 1
+                    if pvw_changed:
+                        self._preview_seq += 1
+                    self._output_fps = measured_fps
+
+                interval = 1.0 / max(5, fps)
+                now_end = time.perf_counter()
+                if next_deadline < now_end - interval:
+                    next_deadline = now_end + interval
+                else:
+                    next_deadline += interval
+                wait_s = next_deadline - now_end
+                if wait_s > 0.0:
+                    self._wakeup_event.wait(wait_s)
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass

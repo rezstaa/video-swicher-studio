@@ -92,7 +92,9 @@ class NDIOutput:
         self._enabled = False
         self._last_error = ""
         self._resolved_name = ""
-        self._bgra_buf: Optional[np.ndarray] = None
+        self._bgra_bufs: list[Optional[np.ndarray]] = [None, None]
+        self._buf_idx: int = 0
+        self._has_async: bool = False
 
     @property
     def available(self) -> bool:
@@ -150,6 +152,9 @@ class NDIOutput:
                 lib.NDIlib_send_create.argtypes = [POINTER(_NDISendCreate)]
                 lib.NDIlib_send_create.restype = c_void_p
                 lib.NDIlib_send_send_video_v2.argtypes = [c_void_p, POINTER(_NDIVideoFrameV2)]
+                self._has_async = hasattr(lib, "NDIlib_send_send_video_async_v2")
+                if self._has_async:
+                    lib.NDIlib_send_send_video_async_v2.argtypes = [c_void_p, POINTER(_NDIVideoFrameV2)]
                 lib.NDIlib_send_destroy.argtypes = [c_void_p]
                 lib.NDIlib_send_get_no_connections.argtypes = [c_void_p, c_uint32]
                 lib.NDIlib_send_get_no_connections.restype = c_int
@@ -204,10 +209,14 @@ class NDIOutput:
             self._resolved_name = ""
             if self._sender is not None and self._lib is not None:
                 try:
+                    if self._has_async:
+                        self._lib.NDIlib_send_send_video_async_v2(self._sender, None)
                     self._lib.NDIlib_send_destroy(self._sender)
                 except Exception:
                     pass
             self._sender = None
+            self._bgra_bufs = [None, None]
+            self._buf_idx = 0
 
     def send_frame(self, frame_bgr: np.ndarray, fps: int = 30) -> None:
         with self._lock:
@@ -215,11 +224,27 @@ class NDIOutput:
                 return
             sender = self._sender
             lib = self._lib
+            use_async = self._has_async
 
         h, w = frame_bgr.shape[:2]
-        if self._bgra_buf is None or self._bgra_buf.shape[:2] != (h, w):
-            self._bgra_buf = np.empty((h, w, 4), dtype=np.uint8)
-        bgra = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2BGRA, dst=self._bgra_buf)
+        if use_async:
+            buf = self._bgra_bufs[self._buf_idx]
+            if buf is None or buf.shape[:2] != (h, w):
+                # Flush any in-flight async buffer before reallocating on resolution change
+                try:
+                    lib.NDIlib_send_send_video_async_v2(sender, None)
+                except Exception:
+                    pass
+                self._bgra_bufs[0] = np.empty((h, w, 4), dtype=np.uint8)
+                self._bgra_bufs[1] = np.empty((h, w, 4), dtype=np.uint8)
+                buf = self._bgra_bufs[self._buf_idx]
+            self._buf_idx ^= 1
+        else:
+            if self._bgra_bufs[0] is None or self._bgra_bufs[0].shape[:2] != (h, w):
+                self._bgra_bufs[0] = np.empty((h, w, 4), dtype=np.uint8)
+            buf = self._bgra_bufs[0]
+
+        bgra = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2BGRA, dst=buf)
         vf = _NDIVideoFrameV2(
             xres=w,
             yres=h,
@@ -235,7 +260,10 @@ class NDIOutput:
             timestamp=0,
         )
         try:
-            lib.NDIlib_send_send_video_v2(sender, byref(vf))
+            if use_async:
+                lib.NDIlib_send_send_video_async_v2(sender, byref(vf))
+            else:
+                lib.NDIlib_send_send_video_v2(sender, byref(vf))
         except Exception as exc:
             self._last_error = str(exc)
 

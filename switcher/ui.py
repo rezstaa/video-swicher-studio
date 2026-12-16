@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import sys
 import threading
@@ -146,17 +147,22 @@ QPushButton#FtbBtn:checked {
     border-color: #f87171;
     color: #ffffff;
 }
-QComboBox, QSpinBox {
+QComboBox, QSpinBox, QLineEdit#ChannelLabelEdit {
     background-color: #0d1119;
     color: #e2e8f0;
     border: 1px solid #263044;
     border-radius: 6px;
     padding: 4px 8px;
 }
-QComboBox:hover, QSpinBox:hover {
+QLineEdit#ChannelLabelEdit {
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QComboBox:hover, QSpinBox:hover, QLineEdit#ChannelLabelEdit:hover {
     border-color: #3b4b6b;
 }
-QComboBox:focus, QSpinBox:focus {
+QComboBox:focus, QSpinBox:focus, QLineEdit#ChannelLabelEdit:focus {
     border-color: #3b82f6;
 }
 QComboBox:disabled {
@@ -459,6 +465,27 @@ class _NoWheelComboBox(QComboBox):
         event.ignore()
 
 
+class _LabelLineEdit(QLineEdit):
+    """Compact channel label input that pauses global hotkeys while typing and commits on Enter/Esc."""
+
+    focus_changed = Signal(bool)
+
+    def focusInEvent(self, event) -> None:
+        self.focus_changed.emit(True)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.focus_changed.emit(False)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+            self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 def _source_identity(spec: Optional[dict]) -> Optional[Tuple]:
     """Return a hashable uniqueness key for concrete inputs; None for reusable fallback sources."""
     if not spec:
@@ -488,6 +515,8 @@ class ChannelCard(QFrame):
     video_restart_requested = Signal(str)
     video_loop_changed = Signal(str, bool)
     remove_requested = Signal(str)
+    label_changed = Signal(str, str)
+    label_editing_changed = Signal(bool)
 
     def __init__(
         self,
@@ -507,6 +536,29 @@ class ChannelCard(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(5)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(4)
+        self.index_pill = QLabel(f"IN {index_num}")
+        self.index_pill.setStyleSheet(
+            "background-color: #162033; color: #93c5fd; border: 1px solid #263654;"
+            "border-radius: 5px; padding: 2px 6px; font-size: 10px; font-weight: 700;"
+        )
+        hdr_row.addWidget(self.index_pill)
+
+        self.label_edit = _LabelLineEdit()
+        self.label_edit.setObjectName("ChannelLabelEdit")
+        self.label_edit.setPlaceholderText(f"Rename kamera {index_num}...")
+        self.label_edit.setMaxLength(40)
+        self.label_edit.setMinimumWidth(0)
+        self.label_edit.setMaximumHeight(24)
+        self.label_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.label_edit.setClearButtonEnabled(True)
+        self.label_edit.setToolTip("Beri / ubah nama kamera ini (tekan Enter untuk simpan, kosongkan untuk reset)")
+        self.label_edit.textChanged.connect(self._on_label_text_changed)
+        self.label_edit.focus_changed.connect(self.label_editing_changed.emit)
+        hdr_row.addWidget(self.label_edit, 1)
+        layout.addLayout(hdr_row)
 
         self.canvas = VideoCanvas(f"IN {index_num}")
         self.canvas.setMinimumHeight(96)
@@ -611,6 +663,7 @@ class ChannelCard(QFrame):
         layout.addLayout(row3)
 
         self._updating_combo = False
+        self._custom_label: str = ""
         self._custom_image_path: str = ""
         self._custom_video_path: str = ""
         self._last_tally_key: str = ""
@@ -634,7 +687,29 @@ class ChannelCard(QFrame):
 
     def set_index_num(self, index_num: int) -> None:
         self.index_num = index_num
+        self.index_pill.setText(f"IN {index_num}")
+        self.label_edit.setPlaceholderText(f"Rename kamera {index_num}...")
         self.canvas.set_badge(f"IN {index_num}")
+
+    @property
+    def custom_label(self) -> str:
+        return self._custom_label
+
+    def set_custom_label(self, label: str, emit: bool = False) -> None:
+        clean = label.strip()
+        self._custom_label = clean
+        self.label_edit.blockSignals(True)
+        self.label_edit.setText(clean)
+        self.label_edit.blockSignals(False)
+        if emit:
+            self.label_changed.emit(self.slot_id, clean)
+
+    def _on_label_text_changed(self, text: str) -> None:
+        clean = text.strip()
+        if clean == self._custom_label:
+            return
+        self._custom_label = clean
+        self.label_changed.emit(self.slot_id, clean)
 
     def populate_options(
         self,
@@ -876,6 +951,8 @@ class MainWindow(QMainWindow):
         self.slot_ids: List[str] = list(self.INITIAL_SLOTS)
         self._next_slot_num: int = len(self.INITIAL_SLOTS) + 1
         self._num_shortcuts: Dict[int, QShortcut] = {}
+        self._hotkeys: List[QShortcut] = []
+        self._channel_labels: Dict[str, str] = self._load_channel_labels()
         self.cards: Dict[str, ChannelCard] = {}
         self.program_window: Optional[ProgramFeedWindow] = None
         self._ui_tick: int = 0
@@ -1228,14 +1305,32 @@ class MainWindow(QMainWindow):
 
     def _create_channel_card(self, sid: str, index_num: int, removable: bool) -> ChannelCard:
         card = ChannelCard(sid, index_num, removable=removable)
+        saved_lbl = self._channel_labels.get(sid, "")
+        if saved_lbl:
+            card.set_custom_label(saved_lbl, emit=False)
         card.preview_requested.connect(self._on_card_clicked)
         card.cut_requested.connect(self._on_card_double_clicked)
         card.source_changed.connect(self._on_channel_source_changed)
+        card.label_changed.connect(self._on_channel_label_changed)
+        card.label_editing_changed.connect(lambda editing: self._set_hotkeys_enabled(not editing))
         card.video_play_pause_requested.connect(self._on_video_play_pause)
         card.video_restart_requested.connect(self._on_video_restart)
         card.video_loop_changed.connect(self._on_video_loop_changed)
         card.remove_requested.connect(self.remove_input_channel)
         return card
+
+    def _sync_pip_combo(self) -> None:
+        prev_pip = self.pip_source_combo.currentData()
+        self.pip_source_combo.blockSignals(True)
+        self.pip_source_combo.clear()
+        for i, sid in enumerate(self.slot_ids, start=1):
+            card = self.cards.get(sid)
+            lbl = card.custom_label if card is not None else ""
+            text = f"PiP: IN {i} ({lbl})" if lbl else f"PiP: IN {i}"
+            self.pip_source_combo.addItem(text, sid)
+        pip_idx = self.pip_source_combo.findData(prev_pip)
+        self.pip_source_combo.setCurrentIndex(pip_idx if pip_idx >= 0 else min(1, len(self.slot_ids) - 1))
+        self.pip_source_combo.blockSignals(False)
 
     def _relayout_cards(self) -> None:
         while self.mv_grid.count():
@@ -1245,20 +1340,12 @@ class MainWindow(QMainWindow):
         for idx, sid in enumerate(self.slot_ids):
             card = self.cards[sid]
             card.set_index_num(idx + 1)
-            card.setMinimumHeight(185 if multi_row else 0)
+            card.setMinimumHeight(210 if multi_row else 0)
             row = idx // 5
             col = idx % 5
             self.mv_grid.addWidget(card, row, col)
 
-        # Keep PiP source selector synced with current slot list
-        prev_pip = self.pip_source_combo.currentData()
-        self.pip_source_combo.blockSignals(True)
-        self.pip_source_combo.clear()
-        for i, sid in enumerate(self.slot_ids, start=1):
-            self.pip_source_combo.addItem(f"PiP: IN {i}", sid)
-        pip_idx = self.pip_source_combo.findData(prev_pip)
-        self.pip_source_combo.setCurrentIndex(pip_idx if pip_idx >= 0 else min(1, len(self.slot_ids) - 1))
-        self.pip_source_combo.blockSignals(False)
+        self._sync_pip_combo()
 
     def add_input_channel(self, spec: Optional[dict] = None) -> str:
         """Add a new input channel (IN 6, IN 7, ...) beyond the initial 5."""
@@ -1344,11 +1431,76 @@ class MainWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         self._refresh_number_shortcuts()
 
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self).activated.connect(self._on_auto)
-        QShortcut(QKeySequence("C"), self).activated.connect(self._on_cut)
-        QShortcut(QKeySequence(Qt.Key.Key_Return), self).activated.connect(self._on_cut)
-        QShortcut(QKeySequence("P"), self).activated.connect(self.pip_chk.toggle)
-        QShortcut(QKeySequence("B"), self).activated.connect(self.ftb_btn.toggle)
+        for key_seq, slot in (
+            (QKeySequence(Qt.Key.Key_Space), self._on_auto),
+            (QKeySequence("C"), self._on_cut),
+            (QKeySequence(Qt.Key.Key_Return), self._on_cut),
+            (QKeySequence("P"), self.pip_chk.toggle),
+            (QKeySequence("B"), self.ftb_btn.toggle),
+        ):
+            sc = QShortcut(key_seq, self)
+            sc.activated.connect(slot)
+            self._hotkeys.append(sc)
+
+    def _set_hotkeys_enabled(self, enabled: bool) -> None:
+        for sc in self._num_shortcuts.values():
+            sc.setEnabled(enabled)
+        for sc in self._hotkeys:
+            sc.setEnabled(enabled)
+
+    @staticmethod
+    def _labels_file_path() -> Path:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return Path(base) / "VideoSwitcherStudio" / "channel_labels.json"
+
+    def _load_channel_labels(self) -> Dict[str, str]:
+        try:
+            p = self._labels_file_path()
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k): str(v).strip() for k, v in data.items() if str(v).strip()}
+        except Exception:
+            pass
+        return {}
+
+    def _save_channel_labels(self) -> None:
+        try:
+            p = self._labels_file_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self._channel_labels, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _default_source_label(slot_id: str, cfg: dict) -> str:
+        kind = cfg.get("type", "pattern")
+        if kind == "display":
+            return str(cfg.get("label") or f"Display {int(cfg.get('index', 1))}")
+        if kind == "camera":
+            return str(cfg.get("label") or cfg.get("name") or "Camera")
+        if kind == "window":
+            return str(cfg.get("label") or f"Window {int(cfg.get('hwnd', 0))}")
+        if kind == "ndi":
+            return str(cfg.get("name") or "NDI Input")
+        if kind in ("video", "image"):
+            path = str(cfg.get("path", "")).replace("\\", "/")
+            return path.rsplit("/", 1)[-1] if path else kind.capitalize()
+        return str(cfg.get("label") or f"Standby {slot_id.upper()}")
+
+    def _on_channel_label_changed(self, slot_id: str, new_label: str) -> None:
+        clean = new_label.strip()
+        if clean:
+            self._channel_labels[slot_id] = clean
+        else:
+            self._channel_labels.pop(slot_id, None)
+        self._save_channel_labels()
+
+        card = self.cards.get(slot_id)
+        src = self.engine.get_source(slot_id)
+        if src is not None and card is not None:
+            src.label = clean or self._default_source_label(slot_id, card.current_config())
+        self._sync_pip_combo()
 
     def _exclude_hwnds_set(self) -> set[int]:
         s: set[int] = set()
@@ -1604,6 +1756,9 @@ class MainWindow(QMainWindow):
 
     def _apply_channel_source(self, slot_id: str, cfg: dict) -> None:
         src = self._build_source(slot_id, cfg)
+        custom = self._channel_labels.get(slot_id, "").strip()
+        if custom:
+            src.label = custom
         self.engine.set_slot(slot_id, src)
 
     def _on_channel_source_changed(self, slot_id: str, cfg: dict) -> None:

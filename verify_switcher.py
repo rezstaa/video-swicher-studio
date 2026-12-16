@@ -280,6 +280,34 @@ def test_pipeline() -> None:
     assert not win.engine.ndi_output.active and not win.engine.vcam_output.active, "off mode failed"
     print("Output mode switching (ndi / obs_vcam / obs_window / both / off) passed!")
 
+    # Test Iriun "Looking for the phone" cat standby replacement -> plain "No Input Detected"
+    import numpy as np
+    from switcher.sources import _get_iriun_text_mask, _is_iriun_standby_frame, make_plain_text_frame
+
+    plain = make_plain_text_frame(1280, 720, "No Input Detected")
+    assert plain.shape == (720, 1280, 3) and plain[0, 0].max() == 0 and not _is_iriun_standby_frame(plain)
+    fake_iriun = np.zeros((720, 1280, 3), dtype=np.uint8)
+    mask = _get_iriun_text_mask()
+    fake_iriun[360 + 3 : 360 + 16, 640 - 69 : 640 + 69][mask] = (255, 255, 255)
+    assert _is_iriun_standby_frame(fake_iriun), "Expected Iriun standby detector to match text mask"
+    print("Iriun standby replacement ('No Input Detected') passed!")
+
+    # Verify renameable camera label (PVW/PGM/IN badge + PiP combo + hotkey pause + clean reset)
+    win._on_card_clicked("ch2")
+    win.cards["ch2"].label_edit.focus_changed.emit(True)
+    assert all(not sc.isEnabled() for sc in win._hotkeys), "Expected hotkeys paused while renaming label"
+    win.cards["ch2"].label_edit.setText("Kamera Mimbar")
+    win.cards["ch2"].label_edit.focus_changed.emit(False)
+    assert all(sc.isEnabled() for sc in win._hotkeys), "Expected hotkeys re-enabled after renaming"
+    win._refresh_ui()
+    assert win.engine.get_source("ch2").label == "Kamera Mimbar"
+    assert win.pvw_canvas._badge_text == "PVW: Kamera Mimbar"
+    assert win.pip_source_combo.itemText(1) == "PiP: IN 2 (Kamera Mimbar)"
+    win.cards["ch2"].label_edit.setText("")
+    win._refresh_ui()
+    assert win.engine.get_source("ch2").label != "Kamera Mimbar"
+    print("Renameable camera label & hotkey protection passed!")
+
     app.processEvents()
     win._refresh_ui()
     min_sz = win.minimumSizeHint()

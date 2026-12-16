@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import sys
 import threading
 import time
+import zlib
 from ctypes import (
     POINTER,
     Structure,
@@ -110,6 +112,74 @@ def make_slate(
         cv2.putText(img, subtitle, (sx, sy), font, 0.68 * scale, (165, 175, 195), 1, cv2.LINE_AA)
 
     return img
+
+
+_PLAIN_TEXT_CACHE: dict[tuple[int, int, str], np.ndarray] = {}
+
+
+def make_plain_text_frame(width: int, height: int, text: str = "No Input Detected") -> np.ndarray:
+    """Create a plain solid black frame containing only centered text with zero logos or bars."""
+    key = (int(width), int(height), text)
+    cached = _PLAIN_TEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    scale = max(0.6, width / 1280.0)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = max(1, int(round(2.0 * scale)))
+    (tw, th), _ = cv2.getTextSize(text, font, 1.0 * scale, thickness)
+    tx = max(16, (width - tw) // 2)
+    ty = (height + th) // 2
+    cv2.putText(img, text, (tx, ty), font, 1.0 * scale, (230, 235, 242), thickness, cv2.LINE_AA)
+    _PLAIN_TEXT_CACHE[key] = img
+    return img
+
+
+# Exact 13x138 white-text bitmask for Iriun Webcam's centered "Looking for the phone" standby banner
+_IRIUN_TEXT_B64 = (
+    "eNo9TkEKwjAQnBLwFOjVXvKGlgVPEr8SKOwbBD3UXzQgfsIPVISeFu/eWvoBHyBomliHYWcZhmE64NYAXaQGUAY6wEGFTyGas78GB"
+    "DGlsnHaHG2+3R/GwVpjTSfy9P7kz1okUORFtGV2zIp2igLeWh6FbwvfiGBO3IPdM6/YEWFOlEtJu5R8Loa4Huo+uxo1VVM1AGkI0p"
+    "AfOEn5N/IkOt4vcHlBAQ=="
+)
+_IRIUN_TEXT_MASK: Optional[np.ndarray] = None
+
+
+def _get_iriun_text_mask() -> np.ndarray:
+    global _IRIUN_TEXT_MASK
+    if _IRIUN_TEXT_MASK is None:
+        raw = zlib.decompress(base64.b64decode(_IRIUN_TEXT_B64))
+        _IRIUN_TEXT_MASK = np.unpackbits(np.frombuffer(raw, dtype=np.uint8))[: 13 * 138].reshape((13, 138)).astype(bool)
+    return _IRIUN_TEXT_MASK
+
+
+def _is_iriun_standby_frame(bgr: np.ndarray) -> bool:
+    """Detect Iriun Webcam's 'Looking for the phone' sleeping-cat standby screen across any resolution."""
+    if bgr is None or bgr.ndim != 3:
+        return False
+    h, w = bgr.shape[:2]
+    if h < 240 or w < 320:
+        return False
+    # Standby background is solid black outside the small centered sprite + text
+    if (
+        int(bgr[8, 8].max()) > 12
+        or int(bgr[8, w - 9].max()) > 12
+        or int(bgr[h - 9, 8].max()) > 12
+        or int(bgr[h - 9, w - 9].max()) > 12
+    ):
+        return False
+    cy, cx = h // 2, w // 2
+    y0, y1 = cy + 3, cy + 16
+    x0, x1 = cx - 69, cx + 69
+    if y0 < 0 or y1 > h or x0 < 0 or x1 > w:
+        return False
+    crop = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY) > 128
+    mask = _get_iriun_text_mask()
+    inter = int((crop & mask).sum())
+    if inter == 0:
+        return False
+    union = int((crop | mask).sum())
+    return (inter / float(union)) >= 0.85
 
 
 class VideoSource:
@@ -406,6 +476,9 @@ class CameraSource(VideoSource):
         self.mirror = mirror
         self.capture_resolution = capture_resolution.strip()
         self.dshow_index = dshow_index
+        self._is_iriun = "iriun" in device_name.lower()
+        self._in_standby = False
+        self._last_standby_size: Tuple[int, int] = (0, 0)
         self._input_size: Tuple[int, int] = (0, 0)
 
     def get_input_size(self) -> Tuple[int, int]:
@@ -458,6 +531,10 @@ class CameraSource(VideoSource):
             try:
                 c = cv2.VideoCapture(int(self.dshow_index), backend)
                 if c is not None and c.isOpened():
+                    try:
+                        c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    except Exception:
+                        pass
                     if self.capture_resolution and "x" in self.capture_resolution.lower():
                         try:
                             rw, rh = self.capture_resolution.lower().split("x", 1)
@@ -489,20 +566,10 @@ class CameraSource(VideoSource):
                     time.sleep(0.03)
                     continue
                 got_any_frame = True
-                h, w = bgr.shape[:2]
-                with self._lock:
-                    self._input_size = (w, h)
-                if self.mirror:
-                    bgr = cv2.flip(bgr, 1)
-                tw, th = self._target_w, self._target_h
-                fitted = fit_frame_to_canvas(bgr, tw, th, self._fit_mode)
                 now = time.perf_counter()
-                fps_count += 1
-                if now - fps_timer >= 1.0:
-                    measured_fps = fps_count / (now - fps_timer)
-                    fps_count = 0
-                    fps_timer = now
-                self._update_frame(fitted, "LIVE", measured_fps)
+                fps_count, fps_timer, measured_fps = self._handle_raw_bgr(
+                    bgr, now, fps_count, fps_timer, measured_fps
+                )
                 interval = (1.0 / max(5, self._target_fps)) if self._priority else 0.125
                 elapsed = time.perf_counter() - t0
                 if elapsed < interval:
@@ -514,8 +581,45 @@ class CameraSource(VideoSource):
             except Exception:
                 pass
 
+    def _handle_raw_bgr(
+        self,
+        bgr: np.ndarray,
+        now: float,
+        fps_count: int,
+        fps_timer: float,
+        measured_fps: float,
+    ) -> Tuple[int, float, float]:
+        h, w = bgr.shape[:2]
+        with self._lock:
+            self._input_size = (w, h)
+        tw, th = self._target_w, self._target_h
+
+        if self._is_iriun and _is_iriun_standby_frame(bgr):
+            if not self._in_standby or self._last_standby_size != (tw, th):
+                self._in_standby = True
+                self._last_standby_size = (tw, th)
+                self._update_frame(make_plain_text_frame(tw, th, "No Input Detected"), "NO SIGNAL", 0.0)
+            return 0, now, 0.0
+
+        self._in_standby = False
+        self._last_standby_size = (0, 0)
+        if self.mirror:
+            bgr = cv2.flip(bgr, 1)
+        fitted = fit_frame_to_canvas(bgr, tw, th, self._fit_mode)
+
+        fps_count += 1
+        if now - fps_timer >= 1.0:
+            measured_fps = fps_count / (now - fps_timer)
+            fps_count = 0
+            fps_timer = now
+
+        self._update_frame(fitted, "LIVE", measured_fps)
+        return fps_count, fps_timer, measured_fps
+
     def _run(self) -> None:
         while not self._stop_event.is_set():
+            self._in_standby = False
+            self._last_standby_size = (0, 0)
             tw, th = self._target_w, self._target_h
             self._update_frame(
                 make_slate(tw, th, self.label, f"Connecting to {self.device_name}...", (220, 165, 45)),
@@ -548,20 +652,9 @@ class CameraSource(VideoSource):
                             continue
                         last_decode_at = now
                         bgr = frame.to_ndarray(format="bgr24")
-                        with self._lock:
-                            self._input_size = (frame.width, frame.height)
-                        if self.mirror:
-                            bgr = cv2.flip(bgr, 1)
-                        tw, th = self._target_w, self._target_h
-                        fitted = fit_frame_to_canvas(bgr, tw, th, self._fit_mode)
-
-                        fps_count += 1
-                        if now - fps_timer >= 1.0:
-                            measured_fps = fps_count / (now - fps_timer)
-                            fps_count = 0
-                            fps_timer = now
-
-                        self._update_frame(fitted, "LIVE", measured_fps)
+                        fps_count, fps_timer, measured_fps = self._handle_raw_bgr(
+                            bgr, now, fps_count, fps_timer, measured_fps
+                        )
             except Exception as exc:
                 if container is None and not self._stop_event.is_set():
                     if self._run_opencv_fallback():
@@ -1203,7 +1296,7 @@ class NDIInputSource(VideoSource):
                     source_to_connect_to=src_struct,
                     color_format=0,  # NDIlib_recv_color_format_BGRX_BGRA
                     bandwidth=100,   # NDIlib_recv_bandwidth_highest
-                    allow_video_fields=True,
+                    allow_video_fields=False,  # Progressive low-latency path (avoids deinterlace buffer)
                     p_ndi_recv_name=f"VideoSwitcher-{self.source_id}".encode("utf-8"),
                 )
                 recv = lib.NDIlib_recv_create_v3(byref(cfg))
@@ -1218,8 +1311,17 @@ class NDIInputSource(VideoSource):
 
                 while not self._stop_event.is_set():
                     vf = _NDIRecvVideoFrameV2()
-                    frame_type = lib.NDIlib_recv_capture_v2(recv, byref(vf), None, None, 250)
+                    frame_type = lib.NDIlib_recv_capture_v2(recv, byref(vf), None, None, 40)
                     if frame_type == 1:  # NDIlib_frame_type_video
+                        # Drain any newer queued NDI frames immediately to eliminate receiver buffer lag
+                        for _ in range(16):
+                            next_vf = _NDIRecvVideoFrameV2()
+                            next_type = lib.NDIlib_recv_capture_v2(recv, byref(next_vf), None, None, 0)
+                            if next_type == 1:
+                                lib.NDIlib_recv_free_video_v2(recv, byref(vf))
+                                vf = next_vf
+                            elif next_type == 0:
+                                break
                         try:
                             now = time.perf_counter()
                             last_frame_at = now
@@ -1235,7 +1337,7 @@ class NDIInputSource(VideoSource):
                                 if vf.FourCC in (self.FOURCC_RGBX, self.FOURCC_RGBA):
                                     bgr = cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGR)
                                 else:
-                                    bgr = np.ascontiguousarray(pixels[:, :, :3])
+                                    bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
 
                                 with self._lock:
                                     self._input_size = (vf.xres, vf.yres)
